@@ -8,3 +8,4 @@ wxPython
 requests
 keyboard
 global_hotkeys
+curl_cffi
