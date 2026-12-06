@@ -1,7 +1,9 @@
+import configparser
 import copy
 import gc
 import json
 import os
+import tempfile
 import random
 import subprocess
 import time
@@ -35,6 +37,179 @@ import time, shutil
 from .realtime_player_utils import *
 from global_hotkeys import register_hotkeys, start_checking_hotkeys
 
+
+def mpv_binary_exists(binary):
+    if not binary:
+        return False
+    if os.path.isabs(binary):
+        return os.path.isfile(binary)
+    return shutil.which(binary) is not None
+
+
+def resolve_mpv_binary(binary, *search_dirs):
+    """Resolve a bare binary name against PATH and the given directories."""
+    if not binary or os.path.isabs(binary):
+        return binary
+    if shutil.which(binary):
+        return binary
+    for directory in search_dirs:
+        if directory:
+            candidate = os.path.join(directory, binary)
+            if os.path.isfile(candidate):
+                return candidate
+    return binary
+
+
+def find_animejanai_root(path=None):
+    """Locate an mpv-AnimeJaNai install (the mpv fork with the aji filter)."""
+    candidates = []
+    if path:
+        candidates.append(path)
+    if os.environ.get("ANIMEJANAI_HOME"):
+        candidates.append(os.environ["ANIMEJANAI_HOME"])
+    if os.environ.get("LOCALAPPDATA"):
+        candidates.append(os.path.join(os.environ["LOCALAPPDATA"], "Programs", "mpv-AnimeJaNai"))
+
+    for candidate in candidates:
+        candidate = os.path.abspath(os.path.expandvars(os.path.expanduser(candidate)))
+        if os.path.isfile(candidate):
+            candidate = os.path.dirname(candidate)
+        if (os.path.isfile(os.path.join(candidate, "animejanai", "inference", "aji.dll")) and
+                os.path.isfile(os.path.join(candidate, "mpv.com"))):
+            return candidate
+    return None
+
+
+def animejanai_rife_model(rife_dir):
+    """Return the newest base RIFE model number, e.g. rife_v4.26.onnx -> 426."""
+    pattern = re.compile(r"^rife_v(\d+)\.(\d+)\.onnx$")
+    versions = []
+    try:
+        for name in os.listdir(rife_dir):
+            match = pattern.match(name)
+            if match:
+                versions.append((int(match.group(1)), int(match.group(2))))
+    except OSError:
+        pass
+    if not versions:
+        return 426
+    major, minor = max(versions)
+    return major * 100 + minor
+
+
+def animejanai_slot_names(root):
+    """Return {slot_number: profile_name} from the user's animejanai.conf."""
+    user_conf = os.path.join(root, "animejanai", "animejanai.conf")
+    config = configparser.ConfigParser(interpolation=None)
+    config.optionxform = str
+    slots = {}
+    try:
+        if config.read(user_conf, encoding="utf-8"):
+            for section in config.sections():
+                match = re.match(r"^slot_(\d+)$", section)
+                if match:
+                    slots[int(match.group(1))] = config.get(section, "profile_name", fallback="")
+    except (configparser.Error, OSError) as e:
+        print(f"Could not read {user_conf}: {e}")
+    return slots
+
+
+def create_animejanai_conf(root, multiplier, slot=None):
+    """Generate an AnimeJaNai chain for the pipeline.
+
+    slot=None -> a RIFE-only chain (no upscaling).
+    slot=N    -> copy chain 1 of the user's slot N (upscaling model) and
+                 override its resolution/fps range and RIFE factor.
+
+    Returns (conf_path, rife_model, profile_name).
+    """
+    animejanai_dir = os.path.join(root, "animejanai")
+    global_opts = {
+        "config_version": "3",
+        "backend": "TensorRT",
+        "backend_auto_fallback": "no",
+        "logging": "yes",
+        "reuse_held_frames": "yes",
+        "native": "on",
+    }
+    user_conf = os.path.join(animejanai_dir, "animejanai.conf")
+    config = configparser.ConfigParser(interpolation=None)
+    config.optionxform = str
+    try:
+        if config.read(user_conf, encoding="utf-8") and config.has_section("global"):
+            for key, value in config.items("global"):
+                global_opts[key] = value
+    except (configparser.Error, OSError) as e:
+        print(f"Could not read {user_conf}: {e}")
+    global_opts["default_slot"] = "1"
+
+    rife = int(multiplier) > 1
+    model = animejanai_rife_model(os.path.join(animejanai_dir, "rife"))
+    profile_name = None
+    chain = {}
+
+    section = f"slot_{int(slot)}" if slot else None
+    if section and config.has_section(section):
+        profile_name = config.get(section, "profile_name", fallback=section)
+        # Take the first chain in the profile (chain_1) and renumber it to 1.
+        chain_prefix = None
+        for key in config.options(section):
+            match = re.match(r"^(chain_\d+_)", key)
+            if match:
+                chain_prefix = match.group(1)
+                break
+        if chain_prefix:
+            for key in config.options(section):
+                if key.startswith(chain_prefix):
+                    chain["chain_1_" + key[len(chain_prefix):]] = config.get(section, key)
+        else:
+            print(f"AnimeJaNai slot {slot} has no model chain, using RIFE only")
+            profile_name = None
+    elif section:
+        print(f"AnimeJaNai slot {slot} not found in {user_conf}, using RIFE only")
+
+    if chain:
+        # Make the chain always match and force the requested RIFE factor.
+        chain["chain_1_min_resolution"] = "0x0"
+        chain["chain_1_max_resolution"] = "16384x16384"
+        chain["chain_1_min_fps"] = "0"
+        chain["chain_1_max_fps"] = "1000"
+    else:
+        chain = {
+            "chain_1_min_resolution": "0x0",
+            "chain_1_max_resolution": "16384x16384",
+            "chain_1_min_fps": "0",
+            "chain_1_max_fps": "1000",
+        }
+        profile_name = None
+    chain["chain_1_rife"] = "yes" if rife else "no"
+    if rife:
+        chain.setdefault("chain_1_rife_model", str(model))
+        chain["chain_1_rife_factor_numerator"] = str(int(multiplier))
+        chain["chain_1_rife_factor_denominator"] = "1"
+    else:
+        chain.pop("chain_1_rife_model", None)
+    chain.setdefault("chain_1_rife_scene_detect_threshold", "0.150")
+    chain.setdefault("chain_1_rife_ensemble", "no")
+    chain.setdefault("chain_1_rife_before_upscale", "yes")
+
+    lines = ["[global]"]
+    lines.extend(f"{key}={value}" for key, value in global_opts.items())
+    lines.extend([
+        "",
+        "[slot_1]",
+        f"profile_name={profile_name or 'nunif-rife'}",
+    ])
+    lines.extend(f"{key}={value}" for key, value in chain.items())
+    lines.append("")
+
+    out_dir = os.path.join(tempfile.gettempdir(), "nunif_animejanai")
+    os.makedirs(out_dir, exist_ok=True)
+    suffix = f"slot{int(slot)}" if profile_name else "rife"
+    conf_path = os.path.join(out_dir, f"{suffix}_x{max(1, int(multiplier))}_{os.getpid()}.conf")
+    with open(conf_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    return conf_path, model, profile_name
 
 
 class StoppableQueue:
@@ -87,7 +262,57 @@ class HLSEncoder:
         self.seg_delta_pause_thres = 2
         self.subtitle_id = 1
         self.restart_mpv_decode_on_seek = True
-        self.mpv_bin = "mpv_.com"# os.path.join(os.path.expanduser("~"), r"rifef _\mpv-x86_64-v3-20250824-git-5faec4e\mpv.com") 
+        self.animejanai_root = find_animejanai_root(getattr(args, "animejanai_path", None))
+        self.rife_backend = getattr(args, "rife_backend", "auto")
+        if self.rife_backend == "auto":
+            self.rife_backend = "animejanai" if self.animejanai_root else "vapoursynth"
+
+        # AnimeJaNai upscaling only makes sense for the local player: the HLS
+        # stream is sized for the headset/client and must stay at out_width.
+        self.animejanai_upscale = bool(getattr(args, "animejanai_upscale", 1)) and args.output_mode == "local_mpv"
+        self.animejanai_slot = int(getattr(args, "animejanai_slot", 1) or 0)
+        if self.animejanai_slot <= 0:
+            self.animejanai_upscale = False
+
+        # Pin mpv's AnimeJaNai CUDA/TensorRT work to one GPU so it does not
+        # contend with nunif's depth/stereo models. `None` means "no pinning".
+        self.animejanai_gpu = None
+        requested_gpu = getattr(args, "animejanai_gpu", None)
+        if requested_gpu is not None:
+            # Explicit value: negative means "do not pin" (see --animejanai-gpu).
+            self.animejanai_gpu = int(requested_gpu)
+            if self.animejanai_gpu < 0:
+                self.animejanai_gpu = None
+        elif self.rife_backend == "animejanai":
+            # Default: keep one GPU free for mpv by moving it to the first GPU
+            # that nunif's --gpu list does not use.
+            try:
+                device_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
+            except Exception:
+                device_count = 0
+            nunif_gpus = {int(g) for g in (getattr(args, "gpu", None) or [0]) if int(g) >= 0}
+            free_gpus = [g for g in range(device_count) if g not in nunif_gpus]
+            if free_gpus:
+                self.animejanai_gpu = free_gpus[0]
+        if self.animejanai_gpu is not None:
+            try:
+                visible_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
+            except Exception:
+                visible_count = 0
+            if visible_count and self.animejanai_gpu >= visible_count:
+                print(f"animejanai gpu {self.animejanai_gpu} does not exist, not pinning")
+                self.animejanai_gpu = None
+
+        self.mpv_bin = resolve_mpv_binary(
+            getattr(args, "mpv_bin", None), self.animejanai_root)
+        if not self.mpv_bin:
+            # The direct mpv.exe supports stdin/stdout pipes and IPC, and unlike
+            # mpv.com it is the real process (killing it cannot orphan a child).
+            animejanai_mpv = os.path.join(self.animejanai_root, "mpv.exe") if self.animejanai_root else None
+            if self.rife_backend == "animejanai" and animejanai_mpv and os.path.isfile(animejanai_mpv):
+                self.mpv_bin = animejanai_mpv
+            else:
+                self.mpv_bin = "mpv_.com"
         # self.mpv_bin = os.path.join(os.path.expanduser("~"), r"rifef _\mpv-x86_64-v3-20250824-git-5faec4e\mpv.com") 
         self.use_ffmpeg_encoder = True
         self.output_pixel_format = getattr(args, "output_pix_fmt", "yuv420p")
@@ -101,7 +326,12 @@ class HLSEncoder:
         self.mpv_log_levels = {"video_decode": "error", "audio_decode": "error", "interpolate": "info", "encode": default_level }
         #mpv log level: fatal error warn info status v debug trace
         #ffmpeg log levels:  quiet panic fatal error warning info verbose debug trace 
-        assert shutil.which(self.mpv_bin)
+        if not mpv_binary_exists(self.mpv_bin):
+            animejanai_mpv = os.path.join(self.animejanai_root, "mpv.exe") if self.animejanai_root else None
+            if animejanai_mpv and os.path.isfile(animejanai_mpv):
+                print(f"mpv binary {self.mpv_bin!r} not found, using {animejanai_mpv}")
+                self.mpv_bin = animejanai_mpv
+        assert mpv_binary_exists(self.mpv_bin), f"mpv binary not found: {self.mpv_bin}"
 
         # ytdlp_options = 'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best'
         # self.ytdlp_video_options = 'bestvideo[height<=1080][ext=mp4]/bestvideo[height<=1080]/bestvideo' 
@@ -169,17 +399,54 @@ class HLSEncoder:
             # "rootBin": "RIFE_PLAYER_ROOT_PATH",
             "mlrtScriptPath": "RIFE_PLAYER_MLRT_SCRIPT_PATH"
         }
-        assert load_rife_config( getattr(args, "rife_config_path", r"C:\Users\%username%\source\repos vs\rifef_\rifef_\folders.ini"), self.interpolate_conf_map)
         self.interpolation_multiplier = args.int_mult 
         if args.auto_settings:
             if self.fps > 30:
                 print("Fps > than 30, overriding interpolation multipler and model")
                 self.interpolation_multiplier = 1
                 self.args.depth_model = "Any_V2_S"
-                
-        self.vsScriptPath = os.getenv("vsScriptPath")
-        os.environ["RIFE_PLAYER_MULTIPLIER"] = str(self.interpolation_multiplier)
-        os.environ["vs_output_pixel_format"] = self.output_pixel_format
+
+        self.animejanai_conf = None
+        self.vsScriptPath = None
+        self.rife_mpv_bin = self.mpv_bin
+        self.player_mpv_bin = resolve_mpv_binary(
+            getattr(args, "player_mpv_bin", None), self.animejanai_root) or self.mpv_bin
+        if self.rife_backend == "animejanai":
+            if not self.animejanai_root:
+                raise RuntimeError(
+                    "--rife-backend=animejanai requires an mpv-AnimeJaNai install "
+                    "(set --animejanai-path or ANIMEJANAI_HOME)")
+            animejanai_mpv = os.path.join(self.animejanai_root, "mpv.exe")
+            self.rife_mpv_bin = animejanai_mpv if os.path.isfile(animejanai_mpv) else self.mpv_bin
+            if not getattr(args, "player_mpv_bin", None):
+                self.player_mpv_bin = self.rife_mpv_bin
+            assert mpv_binary_exists(self.rife_mpv_bin), f"mpv binary not found: {self.rife_mpv_bin}"
+            assert mpv_binary_exists(self.player_mpv_bin), f"mpv binary not found: {self.player_mpv_bin}"
+            slot = self.animejanai_slot if self.animejanai_upscale else None
+            self.animejanai_conf, rife_model, profile_name = create_animejanai_conf(
+                self.animejanai_root, max(1, self.interpolation_multiplier), slot=slot)
+            self.animejanai_profile = profile_name
+            print(f"RIFE backend: animejanai ({self.animejanai_root})")
+            if profile_name:
+                print(f"  upscale profile: slot {slot} ({profile_name}), rife x{self.interpolation_multiplier}")
+                slots = animejanai_slot_names(self.animejanai_root)
+                if slots:
+                    print("  available profiles: " + ", ".join(f"{n}={v or '(unnamed)'}" for n, v in sorted(slots.items())))
+            else:
+                print(f"  rife x{self.interpolation_multiplier}, model {rife_model} (no upscaling)")
+            print(f"  headless/player mpv: {self.rife_mpv_bin}")
+            print(f"  animejanai gpu: {self.animejanai_gpu if self.animejanai_gpu is not None else 'unpinned'}")
+            print(f"  nunif gpu: {getattr(args, 'gpu', None)}")
+            print(f"  conf: {self.animejanai_conf}")
+        else:
+            self.animejanai_profile = None
+            self.rife_backend = "vapoursynth"
+            assert load_rife_config( getattr(args, "rife_config_path", r"C:\Users\%username%\source\repos vs\rifef_\rifef_\folders.ini"), self.interpolate_conf_map)
+            self.vsScriptPath = os.getenv("vsScriptPath")
+            os.environ["RIFE_PLAYER_MULTIPLIER"] = str(self.interpolation_multiplier)
+            os.environ["vs_output_pixel_format"] = self.output_pixel_format
+            print(f"RIFE backend: vapoursynth ({self.vsScriptPath})")
+
         self.using_interpolator = args.output_mode == "hls_ffmpeg" and self.interpolation_multiplier > 1
         self.vapoursynth_buffer_frames = (4,4)
         self.interpolate_started = Future()
@@ -198,6 +465,11 @@ class HLSEncoder:
         self.audio_bytes_per_sample = self.audio_bits_per_sample // 8
         self.audio_bytes_per_second = self.audio_sample_rate * self.audio_channels * self.audio_bytes_per_sample
         self.audio_bytes_per_sample_and_channel = self.audio_channels * self.audio_bytes_per_sample
+        # Bytes the player's lavf audio demuxer probes before starting. The audio
+        # pipe is primed with 1.5 s of data (see encoder()), so this must stay
+        # well below that or mpv deadlocks waiting for more audio (which is only
+        # written per video frame).
+        self.audio_pipe_probe_size = 65536
         self.dec_accumulator = DecimalAccumulator(target=self.audio_bytes_per_sample_and_channel)
 
         # fps_o = self.get_output_fps()
@@ -1031,10 +1303,15 @@ class HLSEncoder:
             buffer_frames = ":".join([str(e) for e in self.vapoursynth_buffer_frames])
 
             fmt_arg = f"format={self.output_pixel_format}"
-            rife_arg = [f'--vf=vapoursynth=[{self.vsScriptPath}]:{buffer_frames},{fmt_arg}'] if self.interpolation_multiplier > 1 else [f"--vf={fmt_arg}"]
+            if self.rife_backend == "animejanai" and (self.interpolation_multiplier > 1 or self.animejanai_upscale):
+                rife_arg = [f'--vf={self.animejanai_rife_vf(out_format=self.output_pixel_format)}']
+            elif self.interpolation_multiplier > 1:
+                rife_arg = [f'--vf=vapoursynth=[{self.vsScriptPath}]:{buffer_frames},{fmt_arg}']
+            else:
+                rife_arg = [f"--vf={fmt_arg}"]
             
             cmd = [
-                self.mpv_bin,
+                self.player_mpv_bin,
                 "-",
                 f"--cache-secs=2", "--cache=yes",
                 # r'd:\1.mkv',  
@@ -1055,6 +1332,12 @@ class HLSEncoder:
                 f'--demuxer-rawvideo-fps={out_fps}',
                 "--aid=1",
                 f'--audio-file={self.encode_mpv_pipe_name}', # Add external audio file
+                # The audio is a WAV streamed through a named pipe. Newer mpv
+                # builds (e.g. the AnimeJaNai fork) block in
+                # avformat_find_stream_info() until "probesize" bytes are
+                # buffered; since the audio is only fed per video frame, the
+                # default 5 MB probe deadlocks before playback starts.
+                f"--demuxer-lavf-probesize={self.audio_pipe_probe_size}",
                 *rife_arg,#,format={self.output_pixel_format}',
                 # "--video-aspect-override=16:9",
                 '--input-ipc-server=' + self.encode_mpv_ipc_pipe_name,
@@ -1245,9 +1528,13 @@ class HLSEncoder:
             print(f"Error creating Windows named pipe: {e}")
         
         buffer_frames = ":".join([str(e) for e in self.vapoursynth_buffer_frames])
+        if self.rife_backend == "animejanai":
+            rife_filter = self.animejanai_rife_vf(out_format=self.output_pixel_format)
+        else:
+            rife_filter = f'vapoursynth=[{self.vsScriptPath}]:{buffer_frames},format={self.output_pixel_format}'
 
         cmd = [
-            self.mpv_bin,
+            self.rife_mpv_bin,
             '-',  # Read from stdin
             "--no-config",
             # "--hwdec=auto-copy",
@@ -1258,7 +1545,7 @@ class HLSEncoder:
             f'--demuxer-rawvideo-h={self.height}',
             '--demuxer-rawvideo-mp-format=bgr24',
             f'--demuxer-rawvideo-fps={self.fps}',
-            f'--vf=vapoursynth=[{self.vsScriptPath}]:{buffer_frames},format={self.output_pixel_format}',
+            f'--vf={rife_filter}',
              '--of=rawvideo',  # Output raw video
              '--ovc=rawvideo',  # Raw video codec
             f'--o={self.interpolate_output_pipe_name}',  
@@ -1454,6 +1741,12 @@ class HLSEncoder:
         return my_env
 
     def get_interpolation_env(self):
+        if self.rife_backend == "animejanai":
+            if getattr(self, "animejanai_gpu", None) is None:
+                return None
+            my_env = os.environ.copy()
+            my_env["CUDA_VISIBLE_DEVICES"] = str(self.animejanai_gpu)
+            return my_env
         my_env = os.environ.copy()
         target_env = os.getenv('pythonPath'.upper())
         my_env["PATH"] = f"{target_env};{my_env['PATH']}"
@@ -1489,6 +1782,27 @@ class HLSEncoder:
 
         width = width * frame_width_scale
         return width
+
+    def animejanai_rife_vf(self, out_format=None):
+        """mpv filter chain that runs the AnimeJaNai fork's built-in inference.
+
+        Raw BGR frames are converted to nv12 and uploaded to CUDA because the
+        aji filter only accepts hardware frames. The generated conf selects the
+        RIFE-only chain or a copy of a user upscale profile (plus RIFE).
+        """
+        animejanai_dir = os.path.join(self.animejanai_root, "animejanai")
+        lib = os.path.join(animejanai_dir, "inference", "aji.dll")
+        model_dir = os.path.join(animejanai_dir, "onnx")
+        rife_dir = os.path.join(animejanai_dir, "rife")
+        vf = ("format=nv12,lavfi=[hwupload_cuda],"
+              f'@aji:animejanai:lib="{lib}"'
+              f':conf="{self.animejanai_conf}"'
+              f':model-dir="{model_dir}"'
+              f':rife-model-dir="{rife_dir}"'
+              ":slot=1:output-444=no")
+        if out_format:
+            vf += f",format={out_format}"
+        return vf
 
     def start(self):
         if self.use_single_ffmpeg_decoder:

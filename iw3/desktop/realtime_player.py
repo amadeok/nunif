@@ -54,7 +54,11 @@ def iw3_desktop_main_hls(args):
             if not args.input or  not path.isfile(args.input):
                 print("File not found:", args.input)
                 exit()
-    
+    # nunif (depth + stereo) runs on the GPUs passed with --gpu (default: GPU 0).
+    # mpv's AnimeJaNai inference is pinned to another GPU with
+    # --animejanai-gpu (default: the first GPU not listed in --gpu).
+    if not args.gpu:
+        args.gpu = [0]
     init_num_threads(args.gpu[0])
     
 
@@ -155,6 +159,26 @@ def create_parser():
                         default="local_mpv", choices=['local_mpv', 'hls_ffmpeg'])
     
     parser.add_argument("--output-pix-fmt", type=str, help="output pixel format", default="yuv420p")
+    parser.add_argument("--mpv-bin", type=str, default=None,
+                        help="mpv binary used for decoding/encoding "
+                             "(default: mpv.exe from the AnimeJaNai install, else mpv_.com)")
+    parser.add_argument("--player-mpv-bin", type=str, default=None,
+                        help="mpv binary used for local_mpv playback "
+                             "(default: same AnimeJaNai mpv.exe; use mpvnet.exe for the mpv.net UI)")
+    parser.add_argument("--rife-backend", type=str, default="auto", choices=["auto", "vapoursynth", "animejanai"],
+                        help="RIFE implementation: vapoursynth (vs-mlrt script) or animejanai "
+                             "(the built-in filter of the mpv-AnimeJaNai fork)")
+    parser.add_argument("--animejanai-path", type=str, default=None,
+                        help="mpv-AnimeJaNai install directory "
+                             "(default: ANIMEJANAI_HOME or %%LOCALAPPDATA%%\\Programs\\mpv-AnimeJaNai)")
+    parser.add_argument("--animejanai-slot", type=int, default=1,
+                        help="AnimeJaNai profile slot used to upscale the local_mpv output "
+                             "(0 disables upscaling; default: 1)")
+    parser.add_argument("--animejanai-gpu", type=int, default=None,
+                        help="GPU used by mpv's AnimeJaNai inference "
+                             "(default: first GPU not listed in --gpu; -1 = no pinning)")
+    parser.add_argument("--animejanai-upscale", type=int, default=1,
+                        help="enable AnimeJaNai upscaling in local_mpv mode (0/1; default: 1)")
     parser.add_argument("--auto-settings", type=bool, help="auto settings", default=False)
     parser.add_argument("--download-first", type=int, help="download input links first instead of trying to use them in real time", default=1)
     parser.add_argument("--subtitle", type=str, help="either a subtitle file, or an id to get it from the source file (eg: 2)", default=None)
